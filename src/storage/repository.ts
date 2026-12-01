@@ -31,27 +31,28 @@ export class ChatRepository {
     getHistory(userId: string, maxMessages: number = 20, promptRevision: number | null = null): ChatMessage[] {
         const db = getConnection();
         const rows = db.prepare(`
-            SELECT role, content, created_at
+            SELECT role, content, customer_text, created_at
             FROM chat_history
             WHERE user_id = ?
               AND (? IS NULL OR role = 'user' OR (role = 'assistant' AND prompt_revision = ?))
             ORDER BY created_at DESC, id DESC
             LIMIT ?
-        `).all(userId, promptRevision, promptRevision, maxMessages) as { role: string; content: string; created_at: string }[];
+        `).all(userId, promptRevision, promptRevision, maxMessages) as { role: ChatMessage["role"]; content: string; customer_text: string | null; created_at: string }[];
         
         // Reverse to get chronological order
         rows.reverse();
         return rows.map(row => ({
-            role: row.role as "system" | "user" | "assistant",
+            role: row.role,
             content: row.content,
+            customerText: row.customer_text ?? undefined,
             created_at: row.created_at
         }));
     }
 
-    addMessage(userId: string, role: "system" | "user" | "assistant", content: string, promptRevision = 0): void {
+    addMessage(userId: string, role: ChatMessage["role"], content: string, promptRevision = 0, customerText?: string): void {
         const db = getConnection();
-        db.prepare("INSERT INTO chat_history (user_id, role, content, prompt_revision) VALUES (?, ?, ?, ?)")
-            .run(userId, role, content, promptRevision);
+        db.prepare("INSERT INTO chat_history (user_id, role, content, prompt_revision, customer_text) VALUES (?, ?, ?, ?, ?)")
+            .run(userId, role, content, promptRevision, customerText ?? null);
     }
 
     clearHistory(userId: string): void {

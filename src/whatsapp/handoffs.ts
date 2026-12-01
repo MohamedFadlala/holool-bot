@@ -51,7 +51,7 @@ export function parseHandoffReply(raw: string, history: ChatMessage[]): { reply:
     if (!action || !Object.hasOwn(HANDOFF_RECIPIENTS, action.recipient) ||
         typeof action.summary !== "string" || !action.summary.trim() || action.summary.length > 6000 ||
         typeof action.consentEvidence !== "string" || !action.consentEvidence.trim() ||
-        !history.some(message => message.role === "user" && message.content.includes(action.consentEvidence))) {
+        !history.some(message => message.role === "user" && (message.customerText ?? message.content).includes(action.consentEvidence))) {
         throw new Error("Invalid handoff action or missing customer consent evidence");
     }
     return { reply: "", handoff: { recipient: action.recipient, summary: action.summary.trim(), consentEvidence: action.consentEvidence } };

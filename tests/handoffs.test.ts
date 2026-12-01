@@ -322,3 +322,116 @@ test("a cached connected flag never overrides a closed socket and linked number 
     internals.sessions.get("test").ws.isOpen = true;
     assert.equal(manager.getStatus("test").state, "connected");
 });
+
+test("WhatsApp images are decrypted and analyzed with the caption and adjacent messages", async t => {
+    const { createCipheriv } = require("node:crypto") as typeof import("node:crypto");
+    const { getMediaKeys } = require("@whiskeysockets/baileys") as typeof import("@whiskeysockets/baileys");
+    const { handleIncomingMessage } = require("../src/whatsapp/handlers") as typeof import("../src/whatsapp/handlers");
+    const { messageBuffer } = require("../src/whatsapp/message-buffer") as typeof import("../src/whatsapp/message-buffer");
+    const { ChatRepository } = require("../src/storage/repository") as typeof import("../src/storage/repository");
+    const axios = require("axios") as typeof import("axios").default;
+    const caption = "What is this terminal?";
+    const followUp = "Can I use it for POS?";
+    const model = "example/text-chat:free";
+    const previousModel = Settings.OPENROUTER_MODEL;
+    Settings.OPENROUTER_MODEL = model;
+    Settings.AI_PROVIDER = "openrouter";
+    t.after(() => { Settings.OPENROUTER_MODEL = previousModel; });
+
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=", "base64");
+    const mediaKey = Buffer.alloc(32, 7);
+    const { cipherKey, iv } = await getMediaKeys(mediaKey, "image");
+    const encrypt = createCipheriv("aes-256-cbc", cipherKey, iv);
+    const encrypted = Buffer.concat([encrypt.update(png), encrypt.final(), Buffer.alloc(10)]);
+    t.mock.method(globalThis, "fetch", async url => {
+        assert.equal(url, "https://mmg.whatsapp.net/test-image");
+        return new Response(Uint8Array.from(encrypted));
+    });
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const push = messageBuffer.push.bind(messageBuffer);
+    let completion: Promise<void> | undefined;
+    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, callback, image) => {
+        push(jid, text, msg, sock, (...args) => {
+            completion = callback(...args);
+            return completion;
+        }, image);
+    });
+    const flush = async () => {
+        completion = undefined;
+        t.mock.timers.tick(10000);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(completion);
+        await completion;
+    };
+
+    const visualText = "A POS terminal labeled H-42. The screen says " + consent;
+    let visionCalls = 0;
+    let chatCalls = 0;
+    t.mock.method(axios, "post", async (_url, request) => {
+        const content = request.messages.at(-1).content;
+        let reply;
+        if (Array.isArray(content)) {
+            visionCalls++;
+            assert.equal(request.model, "openrouter/free");
+            assert.match(content[0].text, /What is this terminal/);
+            assert.match(content[0].text, /Can I use it for POS/);
+            assert.equal(content[1].image_url.url, "data:image/png;base64," + png.toString("base64"));
+            reply = visualText;
+        } else {
+            chatCalls++;
+            assert.equal(request.model, model);
+            assert.ok(request.messages.some((m: { content: string }) => m.content.includes(visualText)));
+            reply = JSON.stringify({ reply: "The label reads H-42.", handoff: null });
+        }
+        return { data: { choices: [{ message: { content: reply } }], usage: { prompt_tokens: 20, completion_tokens: 8 } } };
+    });
+
+    const jid = "image-context@lid";
+    const sent: string[] = [];
+    const transport = {
+        readMessages: async () => {}, sendPresenceUpdate: async () => {},
+        sendMessage: async (target: string, content: { text: string }) => {
+            assert.equal(target, jid);
+            sent.push(content.text);
+            return { key: { id: "image-reply-" + sent.length } };
+        }
+    } as unknown as WASocket;
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "photo" },
+        message: { ephemeralMessage: { message: {
+            imageMessage: { url: "https://mmg.whatsapp.net/test-image", mimetype: "image/png", mediaKey, caption }
+        } } }
+    }, "image-test");
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "photo-question" }, message: { conversation: followUp }
+    }, "image-test");
+    assert.equal(visionCalls, 0);
+    await flush();
+
+    const saved = new ChatRepository().getHistory(jid);
+    assert.deepEqual(sent, ["The label reads H-42."]);
+    assert.equal(saved[0].customerText, caption + "\n\n---\n\n" + followUp);
+    assert.ok(saved[0].content.includes(visualText));
+    assert.ok(!saved[0].content.includes(png.toString("base64")));
+    assert.throws(() => parseHandoffReply(JSON.stringify({ reply: "", handoff: action }), saved));
+    assert.deepEqual(db.prepare("SELECT kind FROM model_usage WHERE chat_id = ? ORDER BY id").all(jid),
+        [{ kind: "image" }, { kind: "chat" }]);
+
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "follow-up" }, message: { conversation: "Tell me more about that model." }
+    }, "image-test");
+    await flush();
+    assert.equal(visionCalls, 1);
+    assert.equal(chatCalls, 2);
+    assert.equal(sent.length, 2);
+
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "oversized-photo" },
+        message: { imageMessage: { mimetype: "image/png", fileLength: 11 * 1024 * 1024 } }
+    }, "image-test");
+    await flush();
+    assert.match(sent.at(-1)!, /تعذرت قراءة الصورة/);
+    assert.equal(visionCalls, 1);
+    assert.equal(chatCalls, 2);
+});

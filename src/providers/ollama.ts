@@ -1,5 +1,6 @@
 import axios from "axios";
-import { AIProvider, ImageDescription } from "./base";
+import type { AIProvider, VisionInput } from "./base";
+import { imageDescription } from "./vision";
 import type { UsageReporter } from "../storage/usage";
 import { Settings } from "../config/settings";
 import { ChatMessage, toDict } from "../storage/models";
@@ -37,51 +38,18 @@ export class OllamaProvider implements AIProvider {
         return response.data.message.content;
     }
 
-    async describeImage(imageBuffer: Buffer, mimeType: string, reportUsage?: UsageReporter): Promise<ImageDescription> {
-        // Convert the image buffer to raw base64 (Ollama expects raw base64, not data URIs)
-        const base64Image = imageBuffer.toString("base64");
-
-        // Prompt specifically for image description and bank transaction detection
-        const prompt = `You are an image analysis assistant. Analyze this image carefully.
-
-Describe what you see in this image in detail. If this image shows a bank transaction receipt, bank transfer confirmation, money transfer slip, or any financial transaction proof, you MUST start your response with exactly "BANK_TRANSACTION:" followed by the description.
-
-If it is NOT a bank transaction or financial receipt, just provide a clear description of what the image contains.
-
-Be concise but thorough in your description.`;
-
-        const payload = {
+    async describeImage(image: VisionInput, reportUsage?: UsageReporter): Promise<string> {
+        const response = await axios.post(`${this.host}/api/chat`, {
             model: this.model,
-            messages: [
-                {
-                    role: "user",
-                    content: prompt,
-                    images: [base64Image]
-                }
-            ],
+            messages: [{ role: "user", content: image.prompt, images: [image.buffer.toString("base64")] }],
             stream: false
-        };
-
-        const response = await axios.post(`${this.host}/api/chat`, payload, {
-            headers: this.headers, timeout: 60000
-        });
+        }, { headers: this.headers, timeout: 60000 });
 
         reportUsage?.({
             provider: "ollama", model: response.data.model || this.model, kind: "image",
             inputTokens: response.data.prompt_eval_count, outputTokens: response.data.eval_count
         });
-        const content = response.data.message.content;
-        const isBankTransaction = content.startsWith("BANK_TRANSACTION:");
-
-        // Clean the description by removing the BANK_TRANSACTION prefix if present
-        const description = isBankTransaction
-            ? content.replace("BANK_TRANSACTION:", "").trim()
-            : content.trim();
-
-        return {
-            description,
-            isBankTransaction
-        };
+        return imageDescription(response.data.message.content);
     }
 
     async healthCheck(): Promise<boolean> {

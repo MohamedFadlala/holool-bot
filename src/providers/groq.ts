@@ -2,10 +2,13 @@ import Groq from "groq-sdk";
 import type { UsageReporter } from "../storage/usage";
 import { Settings } from "../config/settings";
 import { ChatMessage, toDict } from "../storage/models";
-import { AIProvider, ImageDescription } from "./base";
+import type { AIProvider, VisionInput } from "./base";
+import { imageDataUrl, imageDescription } from "./vision";
+
+const visionModel = "qwen/qwen3.8-27b";
 
 export const groqModels = [
-    { id: "qwen/qwen3.8-27b", name: "Qwen 3.8 27B" },
+    { id: visionModel, name: "Qwen 3.8 27B" },
     { id: "openai/gpt-oss-20b", name: "GPT-OSS 20B" },
     { id: "openai/gpt-oss-120b", name: "GPT-OSS 120B" }
 ];
@@ -23,24 +26,34 @@ export class GroqProvider implements AIProvider {
     }
 
     async chat(messages: ChatMessage[], reportUsage?: UsageReporter): Promise<string> {
-        const model = this.model;
+        return this.complete(this.model, messages.map(toDict) as Groq.Chat.ChatCompletionMessageParam[], "chat", reportUsage);
+    }
+
+    async describeImage(image: VisionInput, reportUsage?: UsageReporter): Promise<string> {
+        const reply = await this.complete(visionModel, [{
+            role: "user", content: [
+                { type: "text", text: image.prompt },
+                { type: "image_url", image_url: { url: imageDataUrl(image) } }
+            ]
+        }], "image", reportUsage);
+        return imageDescription(reply);
+    }
+
+    private async complete(model: string, messages: Groq.Chat.ChatCompletionMessageParam[],
+        kind: "chat" | "image", reportUsage?: UsageReporter): Promise<string> {
         const reply = await this.client.chat.completions.create({
             model,
-            messages: messages.map(toDict) as Groq.Chat.ChatCompletionMessageParam[],
+            messages,
             max_completion_tokens: 800
         });
         reportUsage?.({
-            provider: "groq", model: reply.model || model, inputTokens: reply.usage?.prompt_tokens,
+            provider: "groq", model: reply.model || model, kind, inputTokens: reply.usage?.prompt_tokens,
             outputTokens: reply.usage?.completion_tokens, totalTokens: reply.usage?.total_tokens,
             costUsd: 0, costBasis: "free"
         });
         const content = reply.choices[0]?.message.content?.trim();
         if (!content) throw new Error("Groq returned an empty reply.");
         return content;
-    }
-
-    async describeImage(): Promise<ImageDescription> {
-        throw new Error("The selected Groq model only supports text.");
     }
 
     async healthCheck(): Promise<boolean> {

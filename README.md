@@ -45,6 +45,8 @@ The dashboard starts before you enter any API keys. Saved settings and WhatsApp 
 
 - **OpenAI · ChatGPT plan** uses the Codex device-code flow and ChatGPT Responses transport described in [OpenClaw’s OpenAI authentication guide](https://docs.openclaw.ai/providers/openai/authentication). Select **Connect ChatGPT**, enter the one-time code on the OpenAI sign-in page, then choose a model from your account’s catalog and select **Save and activate**. Use **Refresh models** to update the catalog. The linked account’s ChatGPT/Codex allowance covers these requests. Sign-in stays on OpenAI’s page, and the bot keeps its OAuth session on the server. The usage dashboard records tokens and identifies these calls as ChatGPT plan usage. If OpenAI asks you to enable device-code authorization, turn it on in your ChatGPT security settings before retrying.
 
+WhatsApp photos and JPEG, PNG, WebP, and GIF files sent as documents can be analyzed up to 10 MiB per image. The bot uses the caption, nearby messages, and conversation history to answer. Chat history stores the text observations. OpenRouter uses its free router for images, Groq uses Qwen 3.8 27B, and Gemini and ChatGPT use the selected model. The selected ChatGPT model must support image input.
+
 Voice notes use Groq Whisper Large v3 Turbo with any chat provider. holool-bot can reuse the saved Free-plan Groq key. Use **Save Groq key for voice** to configure that key while keeping Gemini or OpenRouter active. A dedicated `GROQ_API_KEY` in the environment takes precedence. To link an account from the terminal, run `npm run start:linked` with the dashboard stopped.
 
 ## Docker

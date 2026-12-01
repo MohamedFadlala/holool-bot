@@ -54,6 +54,7 @@ export function initDb(): void {
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             prompt_revision INTEGER NOT NULL DEFAULT 0,
+            customer_text TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
@@ -104,6 +105,9 @@ export function initDb(): void {
     db.transaction(() => {
         if (!db.prepare("SELECT 1 FROM pragma_table_info('chat_history') WHERE name = 'prompt_revision'").get()) {
             db.exec("ALTER TABLE chat_history ADD COLUMN prompt_revision INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('chat_history') WHERE name = 'customer_text'").get()) {
+            db.exec("ALTER TABLE chat_history ADD COLUMN customer_text TEXT");
         }
     }).immediate();
     console.log(`Database initialized at ${DB_PATH}`);

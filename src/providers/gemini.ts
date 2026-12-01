@@ -1,5 +1,6 @@
-import { GoogleGenerativeAI, Content } from "@google/generative-ai";
-import { AIProvider, ImageDescription } from "./base";
+import { GoogleGenerativeAI, Content, GenerateContentResponse } from "@google/generative-ai";
+import type { AIProvider, VisionInput } from "./base";
+import { imageDescription } from "./vision";
 import type { UsageReporter } from "../storage/usage";
 import { Settings } from "../config/settings";
 import { ChatMessage } from "../storage/models";
@@ -49,25 +50,34 @@ export class GeminiProvider implements AIProvider {
         // A bounded history can start on an assistant reply, which Gemini's chat SDK rejects.
         const firstUser = geminiMessages.findIndex(message => message.role === "user");
         const chat = model.startChat({ history: geminiMessages.slice(firstUser, -1) });
-        const response = await chat.sendMessage(lastMessage.parts);
-        const usage = response.response.usageMetadata as
-            | (typeof response.response.usageMetadata & { thoughtsTokenCount?: number })
+        const { response } = await chat.sendMessage(lastMessage.parts);
+        return this.readResponse(response, "chat", reportUsage);
+    }
+
+    async describeImage(image: VisionInput, reportUsage?: UsageReporter): Promise<string> {
+        const { response } = await this.model.generateContent([
+            { text: image.prompt },
+            { inlineData: { mimeType: image.mimeType, data: image.buffer.toString("base64") } }
+        ], { timeout: 45000 });
+        return imageDescription(this.readResponse(response, "image", reportUsage));
+    }
+
+    private readResponse(response: GenerateContentResponse & { text(): string }, kind: "chat" | "image",
+        reportUsage?: UsageReporter): string {
+        const usage = response.usageMetadata as
+            | (typeof response.usageMetadata & { thoughtsTokenCount?: number })
             | undefined;
         const outputTokens = usage?.totalTokenCount != null && usage.promptTokenCount != null
             ? Math.max(0, usage.totalTokenCount - usage.promptTokenCount)
             : usage?.candidatesTokenCount == null ? undefined
                 : usage.candidatesTokenCount + (usage.thoughtsTokenCount ?? 0);
         reportUsage?.({
-            provider: "gemini", model: this.modelId, inputTokens: usage?.promptTokenCount,
+            provider: "gemini", model: this.modelId, kind, inputTokens: usage?.promptTokenCount,
             outputTokens, totalTokens: usage?.totalTokenCount, costUsd: 0, costBasis: "free"
         });
-        const reply = response.response.text().trim();
+        const reply = response.text().trim();
         if (!reply) throw new Error("Gemini returned an empty reply.");
         return reply;
-    }
-
-    async describeImage(_imageBuffer: Buffer, _mimeType: string): Promise<ImageDescription> {
-        throw new Error("Image description not supported with Gemini provider. Use Ollama provider instead.");
     }
 
     async healthCheck(): Promise<boolean> {

@@ -10,6 +10,7 @@ export interface User {
 export interface ChatMessage {
     role: "system" | "user" | "assistant";
     content: string;
+    customerText?: string;
     created_at?: string; // ISO string
 }
 

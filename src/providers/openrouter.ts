@@ -1,5 +1,6 @@
 import axios from "axios";
-import { AIProvider, ImageDescription } from "./base";
+import type { AIProvider, VisionInput } from "./base";
+import { imageDataUrl, imageDescription } from "./vision";
 import type { UsageReporter } from "../storage/usage";
 import { Settings } from "../config/settings";
 import { ChatMessage, toDict } from "../storage/models";
@@ -45,12 +46,22 @@ export class OpenRouterProvider implements AIProvider {
     }
 
     async chat(messages: ChatMessage[], reportUsage?: UsageReporter): Promise<string> {
-        const payload = {
-            model: this.model,
-            messages: messages.map(toDict)
-        };
+        return this.complete(this.model, messages.map(toDict), "chat", reportUsage);
+    }
 
-        const response = await axios.post(this.baseUrl, payload, {
+    async describeImage(image: VisionInput, reportUsage?: UsageReporter): Promise<string> {
+        // The free router selects an image-capable model even if the active chat model is text-only.
+        const reply = await this.complete(freeRouter.id, [{
+            role: "user", content: [
+                { type: "text", text: image.prompt },
+                { type: "image_url", image_url: { url: imageDataUrl(image) } }
+            ]
+        }], "image", reportUsage);
+        return imageDescription(reply);
+    }
+
+    private async complete(model: string, messages: object[], kind: "chat" | "image", reportUsage?: UsageReporter): Promise<string> {
+        const response = await axios.post(this.baseUrl, { model, messages }, {
             headers: {
                 "Authorization": `Bearer ${this.apiKey}`,
                 "Content-Type": "application/json"
@@ -61,7 +72,7 @@ export class OpenRouterProvider implements AIProvider {
         const usage = response.data.usage;
         const reportedCost = typeof usage?.cost === "number" ? usage.cost : undefined;
         reportUsage?.({
-            provider: "openrouter", model: response.data.model || this.model,
+            provider: "openrouter", model: response.data.model || model, kind,
             inputTokens: usage?.prompt_tokens, outputTokens: usage?.completion_tokens,
             totalTokens: usage?.total_tokens, costUsd: reportedCost ?? 0,
             costBasis: reportedCost === undefined ? "free" : "reported"
@@ -69,10 +80,6 @@ export class OpenRouterProvider implements AIProvider {
         const content = response.data.choices?.[0]?.message?.content?.trim();
         if (!content) throw new Error("OpenRouter returned an empty reply.");
         return content;
-    }
-
-    async describeImage(_imageBuffer: Buffer, _mimeType: string): Promise<ImageDescription> {
-        throw new Error("Image description not supported with OpenRouter provider. Use Ollama provider instead.");
     }
 
     async healthCheck(): Promise<boolean> {

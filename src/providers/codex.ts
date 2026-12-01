@@ -1,7 +1,8 @@
 import { Settings } from "../config/settings";
 import type { ChatMessage } from "../storage/models";
 import type { UsageReporter } from "../storage/usage";
-import type { AIProvider, ImageDescription } from "./base";
+import type { AIProvider, VisionInput } from "./base";
+import { imageDataUrl, imageDescription } from "./vision";
 import { codexCredentials, hasCodexProfile, isCurrentCodexAccess } from "./codex-auth";
 
 const codexBase = "https://chatgpt.com/backend-api/codex";
@@ -150,8 +151,7 @@ export class CodexProvider implements AIProvider {
     private model = Settings.CODEX_CHAT_MODEL;
 
     async chat(messages: ChatMessage[], report?: UsageReporter): Promise<string> {
-        const options = JSON.stringify({
-            model: this.model,
+        return this.respond({
             instructions: messages.filter(message => message.role === "system").map(message => message.content).join("\n\n")
                 || "Respond helpfully to the customer.",
             input: messages.filter(message => message.role !== "system").map(message => ({
@@ -159,7 +159,28 @@ export class CodexProvider implements AIProvider {
                 content: message.role === "assistant"
                     ? [{ type: "output_text", text: message.content, annotations: [] }]
                     : [{ type: "input_text", text: message.content }]
-            })),
+            }))
+        }, report);
+    }
+
+    async describeImage(image: VisionInput, report?: UsageReporter): Promise<string> {
+        const reply = await this.respond({
+            instructions: "Inspect the attached image for the WhatsApp assistant.",
+            input: [{
+                type: "message", role: "user",
+                content: [
+                    { type: "input_text", text: image.prompt },
+                    { type: "input_image", image_url: imageDataUrl(image), detail: "auto" }
+                ]
+            }]
+        }, report && (usage => report({ ...usage, kind: "image" })));
+        return imageDescription(reply);
+    }
+
+    private async respond(request: { instructions: string; input: object[] }, report?: UsageReporter): Promise<string> {
+        const options = JSON.stringify({
+            model: this.model,
+            ...request,
             stream: true,
             store: false,
             tools: []
@@ -181,10 +202,6 @@ export class CodexProvider implements AIProvider {
             throw Object.assign(new Error("ChatGPT could not serve this reply."), { status: result.status });
         }
         return readReply(result.body, this.model, report);
-    }
-
-    async describeImage(): Promise<ImageDescription> {
-        throw new Error("The ChatGPT plan provider is configured for text replies.");
     }
 
     async healthCheck(): Promise<boolean> {

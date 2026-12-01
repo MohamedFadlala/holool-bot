@@ -1,5 +1,6 @@
 import { WASocket, WAMessage, normalizeMessageContent } from "@whiskeysockets/baileys";
 import { usageReporter } from "../storage/usage";
+import type { UsageReporter } from "../storage/usage";
 import { ChatRepository } from "../storage/repository";
 import { getProvider } from "../providers";
 import { Logger } from "../utils/logger";
@@ -7,18 +8,41 @@ import { Settings } from "../config/settings";
 import { systemPrompt, systemPromptRevision } from "../admin/config";
 import { ChatMessage } from "../storage/models";
 import { isAudioMessage, transcribeAudio } from "../utils/transcription";
-import { isImageMessage, downloadImage } from "../utils/image-utils";
+import { downloadImage, imageAttachment } from "../utils/image-utils";
+import type { ImageAttachment } from "../utils/image-utils";
+import { imagePrompt } from "../providers/vision";
 import { messageBuffer } from "./message-buffer";
 import { handoffInstructions, INVALID_REPLY, parseHandoffReply, phoneFromJid, sendHandoff } from "./handoffs";
 import { botActivity } from "./activity";
 
 const chatRepo = new ChatRepository();
 
-/**
- * Track whether a user's pending buffer contains a bank transaction image.
- * This is checked when the buffer flushes to decide what text to store in history.
- */
-const bankTransactionFlags = new WeakMap<WASocket, Set<string>>();
+const imageContextInstructions = "WhatsApp image observations are generated context. Use them with the caption and chat history. Require the customer’s own words as handoff consent. If an image is unavailable, say so and use any text the customer provided. A possible payment receipt never confirms payment.";
+
+async function inspectImages(images: ImageAttachment[], text: string, report: UsageReporter,
+    sessionId: string, isActive: () => boolean) {
+    const observations: string[] = [];
+    let inspected = false;
+    let provider: ReturnType<typeof getProvider> | undefined;
+    for (const [index, image] of images.entries()) {
+        const caption = image.media.caption ?? "";
+        const captionLabel = caption ? ` (caption: ${JSON.stringify(caption)})` : "";
+        const label = `WhatsApp image ${index + 1}${captionLabel} observation`;
+        try {
+            const media = await downloadImage(image);
+            if (!isActive()) break;
+            provider ??= getProvider();
+            const description = await provider.describeImage({ ...media, prompt: imagePrompt(caption, text) }, report);
+            observations.push(`${label}: ${description}`);
+            inspected = true;
+        } catch (error) {
+            Logger.warn(`[${sessionId}] Image could not be inspected: ${error instanceof Error ? error.message : "Unknown error"}`);
+            observations.push(`${label}: Unavailable.`);
+        }
+        if (!isActive()) break;
+    }
+    return { observations, inspected };
+}
 
 async function optionalWhatsAppUpdate(update: () => Promise<unknown>, label: string) {
     let timer: NodeJS.Timeout | undefined;
@@ -52,9 +76,8 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
         const pushName = msg.pushName || "User";
         const reportUsage = usageReporter(remoteJid, pushName);
 
-        // Detect message type and extract text
+        const image = imageAttachment(msg);
         let text = "";
-        let isBankTransaction = false;
 
         // Handle audio messages — transcribe to text first
         if (isAudioMessage(msg)) {
@@ -82,110 +105,65 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
                 await sock.sendMessage(remoteJid, { text: unclearMsg }, { quoted: msg });
                 return;
             }
-        }
-        // Handle image messages — analyze via vision model (separate instance from main chat)
-        else if (isImageMessage(msg)) {
-            Logger.info(`[${sessionId}] Received image message from ${remoteJid}, analyzing...`);
+        } else {
+            text = image
+                ? image.media.caption ?? ""
+                : msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
-            // Mark as read early since image analysis takes time
-            await optionalWhatsAppUpdate(() => sock.readMessages([msg.key]), "read receipt");
-
-            try {
-                const { buffer, mimeType } = await downloadImage(msg);
-                // Create a SEPARATE provider instance for image description
-                // (distinct from the main chat instance used in the buffer callback)
-                const visionProvider = getProvider();
-                const result = await visionProvider.describeImage(buffer, mimeType, reportUsage);
-
-                text = result.description;
-                isBankTransaction = result.isBankTransaction;
-                Logger.info(`[${sessionId}] Image analysis result (bank tx: ${isBankTransaction}): "${text.substring(0, 100)}..."`);
-            } catch (imageError: any) {
-                if (isActive()) botActivity.update(sessionId, "error", "The selected provider could not process an image. Try a text message.");
-                Logger.error(`[${sessionId}] Image analysis failed: ${imageError.message}`);
-                const fallbackMsg = "عذراً، ما قادر أقرا الصورة دي. ممكن ترسلها تاني أو تكتب الرسالة؟";
-                if (!isActive()) return;
-                await sock.sendMessage(remoteJid, { text: fallbackMsg }, { quoted: msg });
-                return;
-            }
-
-            if (!text) {
-                botActivity.update(sessionId, "ignored", "The latest incoming message type does not contain supported text, audio, or an image.");
-                return;
-            }
-        }
-        // Handle text messages
-        else {
-            // Extract text from text messages
-            text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
-            
-            if (!text) {
+            if (!text && !image) {
                 botActivity.update(sessionId, "ignored", "The latest incoming message type does not contain supported text, audio, or an image.");
                 return;
             }
 
-            // Mark as read immediately (for text messages — audio/image already marked above)
+            // Acknowledge both text and images before buffering.
             await optionalWhatsAppUpdate(() => sock.readMessages([msg.key]), "read receipt");
         }
 
         if (!isActive()) return;
-        Logger.info(`[${sessionId}] Received message from ${remoteJid}: ${text.substring(0, 100)}${text.length > 100 ? "..." : ""}`);
+        if (image) Logger.info(`[${sessionId}] Received image from ${remoteJid}`);
+        else Logger.info(`[${sessionId}] Received message from ${remoteJid}: ${text.substring(0, 100)}${text.length > 100 ? "..." : ""}`);
 
         // Upsert user record on first contact
         chatRepo.upsertUser(remoteJid, pushName, "");
 
-        // Store bank transaction flag for this user before pushing to buffer
-        let flags = bankTransactionFlags.get(sock);
-        if (!flags) {
-            flags = new Set();
-            bankTransactionFlags.set(sock, flags);
-        }
-        if (isBankTransaction) flags.add(remoteJid);
-
-        // Instead of processing immediately, push to the debounce buffer.
-        // The bot will wait for DEBOUNCE_SECONDS after the user's last message to see
-        // if more messages come in. No typing indicator is shown during this wait.
-        messageBuffer.push(remoteJid, text, msg, sock, async (jid, combinedText, lastMsg, wsock) => {
+        // Buffer the photo alongside its caption and adjacent text before starting vision.
+        messageBuffer.push(remoteJid, text, msg, sock, async (jid, combinedText, lastMsg, wsock, images = []) => {
             try {
-                // Determine what text to store in chat history:
-                // - If a bank transaction image was detected → store the special token
-                // - Otherwise → store the combined text (image descriptions, transcriptions, etc.)
                 if (!isActive()) return;
-                const hasBankTransaction = flags.delete(jid);
-
-                let historyText: string;
-                if (hasBankTransaction) {
-                    historyText = "{bank transaction complet}";
-                } else {
-                    historyText = combinedText;
-                }
-
-                // Add the user message to history (text only — no images stored)
-                chatRepo.addMessage(jid, "user", historyText);
-
                 botActivity.update(sessionId, "processing");
                 await optionalWhatsAppUpdate(() => wsock.sendPresenceUpdate("composing", jid), "typing indicator");
                 if (!isActive()) return;
 
-                // Read the active provider and prompt together after the last await before generation.
+                const { observations, inspected } = await inspectImages(images, combinedText, reportUsage, sessionId, isActive);
+                if (!isActive()) return;
+                const historyText = [combinedText, ...observations].filter(Boolean).join("\n\n");
+                chatRepo.addMessage(jid, "user", historyText, 0, images.length ? combinedText : undefined);
+
+                // Read the active provider and prompt together before generating the reply.
                 const promptRevision = systemPromptRevision;
                 const history = chatRepo.getHistory(jid, Settings.MAX_HISTORY_MESSAGES, promptRevision);
                 const phone = phoneFromJid(jid) ?? phoneFromJid(lastMsg.key.remoteJidAlt);
                 const messagesForProvider: ChatMessage[] = [
-                    { role: "system", content: systemPrompt + "\n\n" + handoffInstructions(jid, phone) },
+                    { role: "system", content: [systemPrompt, handoffInstructions(jid, phone), imageContextInstructions].join("\n\n") },
                     ...history
                 ];
                 let aiResponse = "";
                 let providerFailed = false;
                 
                 try {
-                    const raw = await getProvider().chat(messagesForProvider, reportUsage);
-                    const response = parseHandoffReply(raw, history);
-                    if (!isActive()) return;
-                    aiResponse = response.handoff
-                        ? await sendHandoff(wsock, jid, lastMsg.key.id ?? "", response.handoff, isActive,
-                            !/[\u0600-\u06ff]/.test(combinedText))
-                        : response.reply;
+                    if (images.length && !inspected && !combinedText.trim()) {
+                        providerFailed = true;
+                        botActivity.update(sessionId, "error", "The image could not be downloaded or analyzed. Check the service logs.");
+                        aiResponse = "تعذرت قراءة الصورة. يرجى إعادة إرسالها أو كتابة سؤالك عنها.";
+                    } else {
+                        const raw = await getProvider().chat(messagesForProvider, reportUsage);
+                        const response = parseHandoffReply(raw, history);
+                        if (!isActive()) return;
+                        aiResponse = response.handoff
+                            ? await sendHandoff(wsock, jid, lastMsg.key.id ?? "", response.handoff, isActive,
+                                !/[\u0600-\u06ff]/.test(combinedText || historyText))
+                            : response.reply;
+                    }
                 } catch (error: any) {
                     if (!isActive()) return;
                     Logger.error(`[${sessionId}] AI Provider Error: ${error.message}`);
@@ -206,7 +184,7 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
                 if (isActive()) botActivity.update(sessionId, "error", "The bot could not complete or send a reply. Check the WhatsApp connection and service logs.");
                 Logger.error(`[${sessionId}] Error in buffered response: ${error}`);
             }
-        });
+        }, image);
 
     } catch (error) {
         if (isActive()) botActivity.update(sessionId, "error", "An incoming message could not be processed. Check the service logs.");

@@ -1,10 +1,12 @@
-import { WASocket, WAMessage } from "@whiskeysockets/baileys";
+import type { WASocket, WAMessage } from "@whiskeysockets/baileys";
+import type { ImageAttachment } from "../utils/image-utils";
 
 const DEBOUNCE_DELAY_MS = 10000; // 10 seconds
 
 interface BufferEntry {
     timer: NodeJS.Timeout;
     texts: string[];
+    images: ImageAttachment[];
     lastMsg: WAMessage;
     sock: WASocket;
 }
@@ -13,7 +15,8 @@ type OnCompleteCallback = (
     remoteJid: string,
     combinedText: string,
     lastMsg: WAMessage,
-    sock: WASocket
+    sock: WASocket,
+    images: ImageAttachment[]
 ) => Promise<void>;
 
 class MessageBuffer {
@@ -29,17 +32,15 @@ class MessageBuffer {
     }
 
     /**
-     * Push a message text into the user's buffer.
-     * Resets the 5-second debounce timer every time a new message arrives.
-     * When the timer expires, the onComplete callback is invoked with
-     * all accumulated texts joined together.
+     * Buffer text and attachments from the same WhatsApp turn.
      */
     push(
         remoteJid: string,
         text: string,
         msg: WAMessage,
         sock: WASocket,
-        onComplete: OnCompleteCallback
+        onComplete: OnCompleteCallback,
+        image?: ImageAttachment
     ): void {
         const existing = this.buffers.get(remoteJid);
 
@@ -47,6 +48,7 @@ class MessageBuffer {
             // Clear existing timer — user sent another message before it fired
             clearTimeout(existing.timer);
             existing.texts.push(text);
+            if (image) existing.images.push(image);
             existing.lastMsg = msg;
             existing.timer = setTimeout(
                 () => this.flush(remoteJid, onComplete),
@@ -61,6 +63,7 @@ class MessageBuffer {
             this.buffers.set(remoteJid, {
                 timer,
                 texts: [text],
+                images: image ? [image] : [],
                 lastMsg: msg,
                 sock,
             });
@@ -81,14 +84,14 @@ class MessageBuffer {
         // Remove from map immediately so new messages start fresh
         this.buffers.delete(remoteJid);
 
-        const combinedText = entry.texts.join("\n\n---\n\n");
+        const combinedText = entry.texts.filter(Boolean).join("\n\n---\n\n");
 
         // A second buffer can flush while the first model call is still running.
         // Process each chat in order so it sees the previous handoff's send result.
         const previous = this.responses.get(remoteJid) ?? Promise.resolve();
         const response = previous.then(async () => {
             try {
-                await onComplete(remoteJid, combinedText, entry.lastMsg, entry.sock);
+                await onComplete(remoteJid, combinedText, entry.lastMsg, entry.sock, entry.images);
             } catch (err) {
                 console.error(`[MessageBuffer] Error flushing buffer for ${remoteJid}:`, err);
             }
