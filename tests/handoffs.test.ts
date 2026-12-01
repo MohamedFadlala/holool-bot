@@ -143,8 +143,8 @@ test("incoming customer messages generate and send handoffs before the customer 
     config.savePrompt(SYSTEM_PROMPT);
     Settings.AI_PROVIDER = "openrouter";
     let flush: (() => Promise<void>) | undefined;
-    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, onComplete) => {
-        flush = () => onComplete(jid, text, msg, sock);
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, onComplete) => {
+        flush = () => onComplete(jid, [incoming], sock);
     });
     let mode: "sales" | "engineer" | "ordinary" | "invalid" = "sales";
     t.mock.method(OpenRouterProvider.prototype, "chat", async messages => {
@@ -202,7 +202,7 @@ test("sales and engineer messages are stored and answered using both phone and L
     let flush: (() => Promise<void>) | undefined;
     let expectedPhone = "";
     Settings.AI_PROVIDER = "openrouter";
-    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, onComplete) => { flush = () => onComplete(jid, text, msg, sock); });
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, onComplete) => { flush = () => onComplete(jid, [incoming], sock); });
     const provider = t.mock.method(OpenRouterProvider.prototype, "chat", async messages => {
         assert.ok(messages[0].content.includes("Visible WhatsApp phone: +" + expectedPhone));
         return JSON.stringify({ reply: "مرحباً، كيف أساعدك؟", handoff: null });
@@ -250,9 +250,9 @@ test("wrapped messages and metadata-first text still produce replies when receip
     const { OpenRouterProvider } = require("../src/providers/openrouter") as typeof import("../src/providers/openrouter");
     const { botActivity } = require("../src/whatsapp/activity") as typeof import("../src/whatsapp/activity");
     let flush: (() => Promise<void>) | undefined;
-    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, onComplete) => {
-        assert.equal(text, "مرحبا");
-        flush = () => onComplete(jid, text, msg, sock);
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, onComplete) => {
+        assert.equal(incoming.text, "مرحبا");
+        flush = () => onComplete(jid, [incoming], sock);
     });
     t.mock.method(OpenRouterProvider.prototype, "chat", async () => JSON.stringify({ reply: "مرحباً بك", handoff: null }));
     Settings.AI_PROVIDER = "openrouter";
@@ -293,7 +293,7 @@ test("processing diagnostics distinguish provider failure from a successful repl
     const { OpenRouterProvider } = require("../src/providers/openrouter") as typeof import("../src/providers/openrouter");
     const { botActivity } = require("../src/whatsapp/activity") as typeof import("../src/whatsapp/activity");
     let flush!: () => Promise<void>;
-    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, onComplete) => { flush = () => onComplete(jid, text, msg, sock); });
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, onComplete) => { flush = () => onComplete(jid, [incoming], sock); });
     t.mock.method(OpenRouterProvider.prototype, "chat", async () => { throw new Error("provider failed"); });
     const transport = {
         readMessages: async () => {}, sendPresenceUpdate: async () => {},
@@ -351,11 +351,11 @@ test("WhatsApp images are decrypted and analyzed with the caption and adjacent m
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const push = messageBuffer.push.bind(messageBuffer);
     let completion: Promise<void> | undefined;
-    t.mock.method(messageBuffer, "push", (jid, text, msg, sock, callback, image) => {
-        push(jid, text, msg, sock, (...args) => {
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, callback) => {
+        push(jid, incoming, sock, (...args) => {
             completion = callback(...args);
             return completion;
-        }, image);
+        });
     });
     const flush = async () => {
         completion = undefined;
@@ -434,4 +434,139 @@ test("WhatsApp images are decrypted and analyzed with the caption and adjacent m
     assert.match(sent.at(-1)!, /تعذرت قراءة الصورة/);
     assert.equal(visionCalls, 1);
     assert.equal(chatCalls, 2);
+});
+
+test("recordings use the linked ChatGPT account, keep message order, and fall back to Groq on denial", async t => {
+    const { createCipheriv } = require("node:crypto") as typeof import("node:crypto");
+    const { getMediaKeys } = require("@whiskeysockets/baileys") as typeof import("@whiskeysockets/baileys");
+    const { handleIncomingMessage } = require("../src/whatsapp/handlers") as typeof import("../src/whatsapp/handlers");
+    const { messageBuffer } = require("../src/whatsapp/message-buffer") as typeof import("../src/whatsapp/message-buffer");
+    const { OpenRouterProvider } = require("../src/providers/openrouter") as typeof import("../src/providers/openrouter");
+    const { ChatRepository } = require("../src/storage/repository") as typeof import("../src/storage/repository");
+    const access = "mock-codex-access";
+    db.prepare("INSERT INTO holool_settings (name, value) VALUES ('openaiCodexSession', ?)").run(JSON.stringify({
+        access, refresh: "mock-refresh", accountId: "mock-account", expires: Date.now() + 600000
+    }));
+    const previous = { provider: Settings.AI_PROVIDER, groqKey: Settings.GROQ_API_KEY };
+    Settings.AI_PROVIDER = "openrouter";
+    Settings.GROQ_API_KEY = "mock-groq-key";
+    t.after(() => {
+        Settings.AI_PROVIDER = previous.provider;
+        Settings.GROQ_API_KEY = previous.groqKey;
+        db.prepare("DELETE FROM holool_settings WHERE name = 'openaiCodexSession'").run();
+    });
+
+    const mediaKey = Buffer.alloc(32, 8);
+    const recording = Buffer.from("Bilingual recording fixture");
+    const encryptedFiles = new Map<string, Buffer>();
+    for (const mediaType of ["audio", "document"] as const) {
+        const { cipherKey, iv } = await getMediaKeys(mediaKey, mediaType);
+        const encrypt = createCipheriv("aes-256-cbc", cipherKey, iv);
+        encryptedFiles.set("https://mmg.whatsapp.net/" + mediaType,
+            Buffer.concat([encrypt.update(recording), encrypt.final(), Buffer.alloc(10)]));
+    }
+
+    const arabicTranscript = "عندي سوبرماركت وعايز أركب POS";
+    const fileTranscript = "I also need inventory and a barcode scanner.";
+    const routes: string[] = [];
+    let denyDictation = false;
+    let unclearDictation = false;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+        const route = String(url);
+        if (route === "data:,") return new Response(""); // Groq SDK probes native FormData support.
+        const encrypted = encryptedFiles.get(route);
+        if (encrypted) return new Response(Uint8Array.from(encrypted));
+        routes.push(route);
+        const file = (options?.body as FormData).get("file") as File;
+        assert.deepEqual(Buffer.from(await file.arrayBuffer()), recording);
+        if (route === "https://chatgpt.com/backend-api/transcribe") {
+            assert.equal(new Headers(options?.headers).get("authorization"), "Bearer " + access);
+            assert.equal(file.name, denyDictation ? "recording.mp3" : "recording.ogg");
+            assert.equal(file.type, denyDictation ? "audio/mpeg" : "audio/ogg");
+            if (denyDictation) return new Response(null, { status: 403 });
+            return Response.json({ text: unclearDictation ? "" : arabicTranscript });
+        }
+        assert.equal(route, "https://api.groq.com/openai/v1/audio/transcriptions");
+        assert.equal(new Headers(options?.headers).get("authorization"), "Bearer mock-groq-key");
+        assert.equal(file.name, "recording.mp3");
+        return Response.json({ text: fileTranscript, duration: 14 });
+    });
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const push = messageBuffer.push.bind(messageBuffer);
+    let completion: Promise<void> | undefined;
+    t.mock.method(messageBuffer, "push", (jid, incoming, sock, callback) => {
+        push(jid, incoming, sock, (...args) => {
+            completion = callback(...args);
+            return completion;
+        });
+    });
+    const flush = async () => {
+        completion = undefined;
+        t.mock.timers.tick(10000);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(completion);
+        await completion;
+    };
+
+    const prompts: string[] = [];
+    t.mock.method(OpenRouterProvider.prototype, "chat", async messages => {
+        prompts.push(messages.at(-1)!.content);
+        return JSON.stringify({ reply: "I can help with POS.", handoff: null });
+    });
+    const jid = "recording-context@lid";
+    const sent: string[] = [];
+    const transport = {
+        readMessages: async () => {}, sendPresenceUpdate: async () => {},
+        sendMessage: async (target: string, content: { text: string }) => {
+            assert.equal(target, jid);
+            sent.push(content.text);
+            return { key: { id: "recording-reply-" + sent.length } };
+        }
+    } as unknown as WASocket;
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-intro" }, message: { conversation: "السلام عليكم" }
+    }, "recording-test");
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-note" },
+        message: { audioMessage: { url: "https://mmg.whatsapp.net/audio", mimetype: "audio/ogg; codecs=opus", mediaKey, seconds: 9, ptt: true } }
+    }, "recording-test");
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-follow-up" }, message: { conversation: "كم جهاز نقدر نربط؟" }
+    }, "recording-test");
+    assert.deepEqual(routes, []);
+    await flush();
+    assert.equal(prompts[0], ["السلام عليكم", arabicTranscript, "كم جهاز نقدر نربط؟"].join("\n\n---\n\n"));
+
+    denyDictation = true;
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-file" },
+        message: { documentWithCaptionMessage: { message: { documentMessage: {
+            url: "https://mmg.whatsapp.net/document", mimetype: "application/octet-stream",
+            fileName: "details.MP3", mediaKey, caption: "More details"
+        } } } }
+    }, "recording-test");
+    await flush();
+    assert.equal(prompts[1], ["More details", fileTranscript].join("\n\n---\n\n"));
+    assert.deepEqual(routes, [
+        "https://chatgpt.com/backend-api/transcribe", "https://chatgpt.com/backend-api/transcribe",
+        "https://api.groq.com/openai/v1/audio/transcriptions"
+    ]);
+    assert.deepEqual(sent, ["I can help with POS.", "I can help with POS."]);
+    assert.deepEqual(new ChatRepository().getHistory(jid).filter(message => message.role === "user").map(message => message.content), prompts);
+    assert.deepEqual(db.prepare("SELECT provider, audio_seconds, cost_basis FROM model_usage WHERE chat_id = ? AND kind = 'audio' ORDER BY id").all(jid), [
+        { provider: "openai", audio_seconds: 9, cost_basis: "subscription" },
+        { provider: "groq", audio_seconds: 14, cost_basis: "estimate" }
+    ]);
+
+    denyDictation = false;
+    unclearDictation = true;
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-unclear" },
+        message: { audioMessage: { url: "https://mmg.whatsapp.net/audio", mimetype: "audio/ogg", mediaKey, seconds: 2 } }
+    }, "recording-test");
+    await flush();
+    assert.match(sent.at(-1)!, /تعذر فهم التسجيل الصوتي/);
+    assert.equal(prompts.length, 2);
+    assert.deepEqual(routes.slice(3), ["https://chatgpt.com/backend-api/transcribe"]);
 });

@@ -57,15 +57,18 @@ function errorResponse(res: ServerResponse, error: unknown) {
 }
 
 function snapshot() {
+    const chatGPTConnected = hasCodexProfile();
+    const groqVoiceConfigured = Boolean(Settings.groqVoiceKey);
     return {
         prompt: systemPrompt,
         activeProvider: Settings.AI_PROVIDER,
         activeModel: Settings[providers[Settings.AI_PROVIDER as ProviderName].model],
         groqFreePlanConfirmed: Settings.GROQ_FREE_PLAN_CONFIRMED,
         geminiFreePlanConfirmed: Settings.GEMINI_FREE_PLAN_CONFIRMED,
-        voiceConfigured: Boolean(Settings.groqVoiceKey),
+        voiceConfigured: chatGPTConnected || groqVoiceConfigured,
+        groqVoiceConfigured,
         providers: Object.fromEntries(Object.entries(providers).map(([name, fields]) => [
-            name, { model: Settings[fields.model], hasKey: fields.key ? Boolean(Settings[fields.key]) : hasCodexProfile() }
+            name, { model: Settings[fields.model], hasKey: fields.key ? Boolean(Settings[fields.key]) : chatGPTConnected }
         ]))
     };
 }

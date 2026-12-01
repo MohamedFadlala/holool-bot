@@ -47,7 +47,11 @@ The dashboard starts before you enter any API keys. Saved settings and WhatsApp 
 
 WhatsApp photos and JPEG, PNG, WebP, and GIF files sent as documents can be analyzed up to 10 MiB per image. The bot uses the caption, nearby messages, and conversation history to answer. Chat history stores the text observations. OpenRouter uses its free router for images, Groq uses Qwen 3.8 27B, and Gemini and ChatGPT use the selected model. The selected ChatGPT model must support image input.
 
-Voice notes use Groq Whisper Large v3 Turbo with any chat provider. holool-bot can reuse the saved Free-plan Groq key. Use **Save Groq key for voice** to configure that key while keeping Gemini or OpenRouter active. A dedicated `GROQ_API_KEY` in the environment takes precedence. To link an account from the terminal, run `npm run start:linked` with the dashboard stopped.
+WhatsApp voice notes and supported audio files sent as documents (Ogg, MP3, M4A, WAV, WebM, and FLAC) are transcribed up to 24 MB per recording. The bot uses the transcript, captions, and conversation history to answer. Chat history stores the transcript.
+
+A linked ChatGPT account is tried first through the Codex client's dictation service for Ogg, MP3, M4A, WAV, and WebM. Availability depends on the linked account. Groq Whisper handles FLAC and is used when ChatGPT is disconnected or explicitly declines a recording. Use **Save Groq key for voice** to configure a Free-plan fallback while keeping the current chat provider. A dedicated `GROQ_API_KEY` in the environment takes precedence over the saved Groq key.
+
+To link a WhatsApp account from the terminal, run `npm run start:linked` with the dashboard stopped.
 
 ## Docker
 
@@ -55,7 +59,7 @@ Copy `.env.example` to `.env` and run `docker compose up --build -d`. Compose pu
 
 ## Chats and API usage
 
-Open **Chats & usage** to view stored WhatsApp conversations and filter recorded API usage by date. The dashboard reads input, output, and total tokens from provider responses. Expand a conversation to see its model usage and transcript. Groq Whisper is measured in audio seconds.
+Open **Chats & usage** to view stored WhatsApp conversations and filter recorded API usage by date. The dashboard reads input, output, and total tokens from provider responses. Expand a conversation to see its model usage and transcript. Transcription usage records the provider and audio duration when available.
 
 The chat list and an open conversation refresh automatically every five seconds while the page is visible. New messages are added without duplicating the transcript or discarding older messages you loaded.
 

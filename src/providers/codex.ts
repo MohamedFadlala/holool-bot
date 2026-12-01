@@ -5,7 +5,8 @@ import type { AIProvider, VisionInput } from "./base";
 import { imageDataUrl, imageDescription } from "./vision";
 import { codexCredentials, hasCodexProfile, isCurrentCodexAccess } from "./codex-auth";
 
-const codexBase = "https://chatgpt.com/backend-api/codex";
+const chatGPTBackend = "https://chatgpt.com/backend-api";
+const codexBase = chatGPTBackend + "/codex";
 // The backend uses the Codex release version to determine which models it can offer.
 const catalogEndpoint = codexBase + "/models?client_version=0.171.0";
 type Credentials = Awaited<ReturnType<typeof codexCredentials>>;
@@ -37,6 +38,24 @@ async function sendWithCodex(send: (auth: Credentials) => Promise<Response>, aut
         response = await send(auth);
     }
     return { response, auth };
+}
+
+export async function transcribeWithCodex(file: File): Promise<string> {
+    // Use the dictation transport from OpenAI's Codex backend client.
+    const form = new FormData();
+    form.set("file", file);
+    const { response } = await sendWithCodex(auth => fetch(chatGPTBackend + "/transcribe", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(45000),
+        headers: { ...codexHeaders(auth), Accept: "application/json" },
+        body: form
+    }), await codexCredentials());
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw Object.assign(new Error(`ChatGPT dictation returned HTTP ${response.status}.`), { status: response.status });
+    }
+    const transcript = await response.json() as { text?: unknown } | null;
+    if (typeof transcript?.text !== "string") throw new Error("ChatGPT returned an invalid transcript.");
+    return transcript.text.trim();
 }
 
 export async function listCodexModels(force = false): Promise<ModelOption[]> {

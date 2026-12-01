@@ -49,9 +49,16 @@ function updateSummary() {
     : activeModel === "openrouter/free" ? "Automatic routes each request to an available free model." : "";
   note.hidden = !note.textContent;
   updateDraft();
-  $("#voice-status").textContent = settings.voiceConfigured
-    ? "Voice transcription is configured with Groq Whisper."
-    : "For voice transcription, save a Free-plan Groq key. You can keep your current chat provider.";
+  const voiceStatus = $("#voice-status");
+  if (settings.providers.openai.hasKey) {
+    voiceStatus.textContent = settings.groqVoiceConfigured
+      ? "Recordings try ChatGPT dictation first, with Groq Whisper available as a fallback."
+      : "Recordings try dictation with your linked ChatGPT account.";
+  } else {
+    voiceStatus.textContent = settings.groqVoiceConfigured
+      ? "Recordings use Groq Whisper."
+      : "Connect ChatGPT or save a Free-plan Groq key to enable recording transcription.";
+  }
 }
 
 function updateDraft() {

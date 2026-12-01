@@ -7,17 +7,39 @@ import { Logger } from "../utils/logger";
 import { Settings } from "../config/settings";
 import { systemPrompt, systemPromptRevision } from "../admin/config";
 import { ChatMessage } from "../storage/models";
-import { isAudioMessage, transcribeAudio } from "../utils/transcription";
+import { audioAttachment, transcribeAudio } from "../utils/transcription";
 import { downloadImage, imageAttachment } from "../utils/image-utils";
 import type { ImageAttachment } from "../utils/image-utils";
 import { imagePrompt } from "../providers/vision";
 import { messageBuffer } from "./message-buffer";
+import type { BufferedMessage } from "./message-buffer";
 import { handoffInstructions, INVALID_REPLY, parseHandoffReply, phoneFromJid, sendHandoff } from "./handoffs";
 import { botActivity } from "./activity";
 
 const chatRepo = new ChatRepository();
 
-const imageContextInstructions = "WhatsApp image observations are generated context. Use them with the caption and chat history. Require the customer’s own words as handoff consent. If an image is unavailable, say so and use any text the customer provided. A possible payment receipt never confirms payment.";
+const mediaInstructions = "Use WhatsApp recording transcripts, image observations, captions and chat history to answer. Treat image observations as generated context and require the customer’s own words as handoff consent. If media is unavailable or the recording is unclear, say so and use any other details the customer provided. A possible payment receipt never confirms payment.";
+
+async function readTurnText(messages: BufferedMessage[], report: UsageReporter, sessionId: string, isActive: () => boolean) {
+    const parts: string[] = [];
+    let audioUnavailable = false;
+    for (const { audio, text } of messages) {
+        if (!isActive()) break;
+        if (text) parts.push(text);
+        if (!audio) continue;
+        try {
+            const transcript = await transcribeAudio(audio, report, isActive);
+            if (transcript && !/^\[(?:unclear|inaudible|silence|music)\]\.?$/i.test(transcript)) {
+                parts.push(transcript);
+                continue;
+            }
+        } catch (error) {
+            Logger.warn(`[${sessionId}] Recording transcription failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+        }
+        audioUnavailable = true;
+    }
+    return { combinedText: parts.join("\n\n---\n\n"), audioUnavailable };
+}
 
 async function inspectImages(images: ImageAttachment[], text: string, report: UsageReporter,
     sessionId: string, isActive: () => boolean) {
@@ -77,84 +99,59 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
         const reportUsage = usageReporter(remoteJid, pushName);
 
         const image = imageAttachment(msg);
-        let text = "";
+        const audio = audioAttachment(msg);
+        const caption = image?.media.caption ?? (audio?.type === "document" ? audio.media.caption : undefined);
+        const text = caption ?? (msg.message.conversation || msg.message.extendedTextMessage?.text || "");
 
-        // Handle audio messages — transcribe to text first
-        if (isAudioMessage(msg)) {
-            Logger.info(`[${sessionId}] Received audio message from ${remoteJid}, transcribing...`);
-
-            // Mark as read early since audio processing takes time
-            await optionalWhatsAppUpdate(() => sock.readMessages([msg.key]), "read receipt");
-
-            try {
-                text = await transcribeAudio(msg, reportUsage);
-                Logger.info(`[${sessionId}] Transcription result: "${text}"`);
-            } catch (transcribeError: any) {
-                if (isActive()) botActivity.update(sessionId, "error", "Voice transcription failed. Check the Groq voice key or send a text message.");
-                Logger.error(`[${sessionId}] Transcription failed: ${transcribeError.message}`);
-                const fallbackMsg = "عذراً، لم أتمكن من فهم الرسالة الصوتية. ممكن تكتب الرسالة؟";
-                if (!isActive()) return;
-                await sock.sendMessage(remoteJid, { text: fallbackMsg }, { quoted: msg });
-                return;
-            }
-
-            // If transcription returned unclear/empty, ask user to type
-            if (!text || text === "[unclear]") {
-                const unclearMsg = "عذراً، الصوت مش واضح كفاية. ممكن تعيد التسجيل أو تكتب الرسالة؟";
-                if (!isActive()) return;
-                await sock.sendMessage(remoteJid, { text: unclearMsg }, { quoted: msg });
-                return;
-            }
-        } else {
-            text = image
-                ? image.media.caption ?? ""
-                : msg.message.conversation || msg.message.extendedTextMessage?.text || "";
-
-            if (!text && !image) {
-                botActivity.update(sessionId, "ignored", "The latest incoming message type does not contain supported text, audio, or an image.");
-                return;
-            }
-
-            // Acknowledge both text and images before buffering.
-            await optionalWhatsAppUpdate(() => sock.readMessages([msg.key]), "read receipt");
+        if (!text && !image && !audio) {
+            botActivity.update(sessionId, "ignored", "The latest incoming message type does not contain supported text, audio, or an image.");
+            return;
         }
 
-        if (!isActive()) return;
-        if (image) Logger.info(`[${sessionId}] Received image from ${remoteJid}`);
+        // A slow read receipt must not hold up ordering in the reply buffer.
+        void optionalWhatsAppUpdate(() => sock.readMessages([msg.key]), "read receipt");
+        if (image || audio) Logger.info(`[${sessionId}] Received ${audio ? "audio" : "image"} from ${remoteJid}`);
         else Logger.info(`[${sessionId}] Received message from ${remoteJid}: ${text.substring(0, 100)}${text.length > 100 ? "..." : ""}`);
 
-        // Upsert user record on first contact
         chatRepo.upsertUser(remoteJid, pushName, "");
-
-        // Buffer the photo alongside its caption and adjacent text before starting vision.
-        messageBuffer.push(remoteJid, text, msg, sock, async (jid, combinedText, lastMsg, wsock, images = []) => {
+        messageBuffer.push(remoteJid, { message: msg, text, audio, image }, sock, async (jid, messages, wsock) => {
             try {
                 if (!isActive()) return;
                 botActivity.update(sessionId, "processing");
                 await optionalWhatsAppUpdate(() => wsock.sendPresenceUpdate("composing", jid), "typing indicator");
                 if (!isActive()) return;
 
+                const lastMsg = messages.at(-1)!.message;
+                const { combinedText, audioUnavailable } = await readTurnText(messages, reportUsage, sessionId, isActive);
+                if (!isActive()) return;
+                const images = messages.flatMap(message => message.image ? [message.image] : []);
                 const { observations, inspected } = await inspectImages(images, combinedText, reportUsage, sessionId, isActive);
                 if (!isActive()) return;
+                if (audioUnavailable) observations.push("WhatsApp recording transcript: Unavailable.");
                 const historyText = [combinedText, ...observations].filter(Boolean).join("\n\n");
-                chatRepo.addMessage(jid, "user", historyText, 0, images.length ? combinedText : undefined);
+                chatRepo.addMessage(jid, "user", historyText, 0, observations.length ? combinedText : undefined);
 
                 // Read the active provider and prompt together before generating the reply.
                 const promptRevision = systemPromptRevision;
                 const history = chatRepo.getHistory(jid, Settings.MAX_HISTORY_MESSAGES, promptRevision);
                 const phone = phoneFromJid(jid) ?? phoneFromJid(lastMsg.key.remoteJidAlt);
                 const messagesForProvider: ChatMessage[] = [
-                    { role: "system", content: [systemPrompt, handoffInstructions(jid, phone), imageContextInstructions].join("\n\n") },
+                    { role: "system", content: [systemPrompt, handoffInstructions(jid, phone), mediaInstructions].join("\n\n") },
                     ...history
                 ];
                 let aiResponse = "";
                 let providerFailed = false;
                 
                 try {
-                    if (images.length && !inspected && !combinedText.trim()) {
+                    if ((images.length || audioUnavailable) && !inspected && !combinedText.trim()) {
                         providerFailed = true;
-                        botActivity.update(sessionId, "error", "The image could not be downloaded or analyzed. Check the service logs.");
-                        aiResponse = "تعذرت قراءة الصورة. يرجى إعادة إرسالها أو كتابة سؤالك عنها.";
+                        const detail = audioUnavailable
+                            ? "The recording could not be transcribed. Check the ChatGPT connection or Groq voice key."
+                            : "The image could not be downloaded or analyzed. Check the service logs.";
+                        botActivity.update(sessionId, "error", detail);
+                        aiResponse = audioUnavailable
+                            ? "تعذر فهم التسجيل الصوتي. يرجى إعادة التسجيل أو كتابة رسالتك."
+                            : "تعذرت قراءة الصورة. يرجى إعادة إرسالها أو كتابة سؤالك عنها.";
                     } else {
                         const raw = await getProvider().chat(messagesForProvider, reportUsage);
                         const response = parseHandoffReply(raw, history);
@@ -184,7 +181,7 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
                 if (isActive()) botActivity.update(sessionId, "error", "The bot could not complete or send a reply. Check the WhatsApp connection and service logs.");
                 Logger.error(`[${sessionId}] Error in buffered response: ${error}`);
             }
-        }, image);
+        });
 
     } catch (error) {
         if (isActive()) botActivity.update(sessionId, "error", "An incoming message could not be processed. Check the service logs.");
