@@ -27,14 +27,22 @@ function socket(send: (jid: string, content: { text: string }) => Promise<unknow
     return { sendMessage: send } as Pick<WASocket, "sendMessage">;
 }
 
+test("ordinary Arabic replies are accepted without creating a handoff", () => {
+    assert.deepEqual(parseHandoffReply("  نعم، أقدر أساعدك.  ", history),
+        { reply: "نعم، أقدر أساعدك.", handoff: null });
+    assert.throws(() => parseHandoffReply(" ", history));
+    assert.throws(() => parseHandoffReply("ن".repeat(8001), history));
+});
+
 test("structured responses validate recipients and consent and fail closed", () => {
     assert.deepEqual(parseHandoffReply(JSON.stringify({ reply: "كيف أساعدك؟", handoff: null }), history),
         { reply: "كيف أساعدك؟", handoff: null });
     assert.deepEqual(parseHandoffReply("```json\n" + JSON.stringify({ reply: "", handoff: action }) + "\n```", history).handoff, action);
     for (const invalid of [
-        "أرسلت طلبك", "{}", '{"reply":"","handoff":null}',
+        '{"reply":"نعم","handoff":', "[]", "{}", '{"reply":"","handoff":null}',
         JSON.stringify({ reply: "", handoff: { ...action, recipient: "249111111111" } }),
         JSON.stringify({ reply: "", handoff: { ...action, recipient: "__proto__" } }),
+        JSON.stringify({ reply: "", handoff: { ...action, recipient: ["sales"] } }),
         JSON.stringify({ reply: "", handoff: { ...action, consentEvidence: "invented consent" } }),
         JSON.stringify({ reply: "", handoff: { ...action, summary: " " } })
     ]) assert.throws(() => parseHandoffReply(invalid, history));
@@ -436,7 +444,7 @@ test("WhatsApp images are decrypted and analyzed with the caption and adjacent m
     assert.equal(chatCalls, 2);
 });
 
-test("recordings use the linked ChatGPT account, keep message order, and fall back to Groq on denial", async t => {
+test("consecutive WhatsApp voice notes receive plain Arabic replies and denied dictation falls back to Groq", async t => {
     const { createCipheriv } = require("node:crypto") as typeof import("node:crypto");
     const { getMediaKeys } = require("@whiskeysockets/baileys") as typeof import("@whiskeysockets/baileys");
     const { handleIncomingMessage } = require("../src/whatsapp/handlers") as typeof import("../src/whatsapp/handlers");
@@ -467,6 +475,7 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
     }
 
     const arabicTranscript = "عندي سوبرماركت وعايز أركب POS";
+    const followUpTranscript = "وعايز أعرف تكلفة التركيب";
     const fileTranscript = "I also need inventory and a barcode scanner.";
     const routes: string[] = [];
     let denyDictation = false;
@@ -484,7 +493,7 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
             assert.equal(file.name, denyDictation ? "recording.mp3" : "recording.ogg");
             assert.equal(file.type, denyDictation ? "audio/mpeg" : "audio/ogg");
             if (denyDictation) return new Response(null, { status: 403 });
-            return Response.json({ text: unclearDictation ? "" : arabicTranscript });
+            return Response.json({ text: unclearDictation ? "" : routes.length === 1 ? arabicTranscript : followUpTranscript });
         }
         assert.equal(route, "https://api.groq.com/openai/v1/audio/transcriptions");
         assert.equal(new Headers(options?.headers).get("authorization"), "Bearer mock-groq-key");
@@ -510,9 +519,11 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
     };
 
     const prompts: string[] = [];
+    const replies = ["نعم، أقدر أساعدك في تركيب نظام نقاط البيع.", "نقدر نوضح ليك تكلفة التركيب بعد معرفة التفاصيل."];
     t.mock.method(OpenRouterProvider.prototype, "chat", async messages => {
         prompts.push(messages.at(-1)!.content);
-        return JSON.stringify({ reply: "I can help with POS.", handoff: null });
+        if (prompts.length === 2) assert.ok(messages.some(message => message.content.includes(arabicTranscript)));
+        return replies[prompts.length - 1] ?? JSON.stringify({ reply: "I can help with POS.", handoff: null });
     });
     const jid = "recording-context@lid";
     const sent: string[] = [];
@@ -538,6 +549,14 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
     await flush();
     assert.equal(prompts[0], ["السلام عليكم", arabicTranscript, "كم جهاز نقدر نربط؟"].join("\n\n---\n\n"));
 
+    await handleIncomingMessage(transport, {
+        key: { remoteJid: jid, id: "voice-second-note" },
+        message: { audioMessage: { url: "https://mmg.whatsapp.net/audio", mimetype: "audio/ogg", mediaKey, seconds: 5, ptt: true } }
+    }, "recording-test");
+    await flush();
+    assert.equal(prompts[1], followUpTranscript);
+    assert.deepEqual(sent, replies);
+
     denyDictation = true;
     await handleIncomingMessage(transport, {
         key: { remoteJid: jid, id: "voice-file" },
@@ -547,15 +566,16 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
         } } } }
     }, "recording-test");
     await flush();
-    assert.equal(prompts[1], ["More details", fileTranscript].join("\n\n---\n\n"));
+    assert.equal(prompts[2], ["More details", fileTranscript].join("\n\n---\n\n"));
     assert.deepEqual(routes, [
         "https://chatgpt.com/backend-api/transcribe", "https://chatgpt.com/backend-api/transcribe",
-        "https://api.groq.com/openai/v1/audio/transcriptions"
+        "https://chatgpt.com/backend-api/transcribe", "https://api.groq.com/openai/v1/audio/transcriptions"
     ]);
-    assert.deepEqual(sent, ["I can help with POS.", "I can help with POS."]);
+    assert.deepEqual(sent, [...replies, "I can help with POS."]);
     assert.deepEqual(new ChatRepository().getHistory(jid).filter(message => message.role === "user").map(message => message.content), prompts);
     assert.deepEqual(db.prepare("SELECT provider, audio_seconds, cost_basis FROM model_usage WHERE chat_id = ? AND kind = 'audio' ORDER BY id").all(jid), [
         { provider: "openai", audio_seconds: 9, cost_basis: "subscription" },
+        { provider: "openai", audio_seconds: 5, cost_basis: "subscription" },
         { provider: "groq", audio_seconds: 14, cost_basis: "estimate" }
     ]);
 
@@ -567,6 +587,6 @@ test("recordings use the linked ChatGPT account, keep message order, and fall ba
     }, "recording-test");
     await flush();
     assert.match(sent.at(-1)!, /تعذر فهم التسجيل الصوتي/);
-    assert.equal(prompts.length, 2);
-    assert.deepEqual(routes.slice(3), ["https://chatgpt.com/backend-api/transcribe"]);
+    assert.equal(prompts.length, 3);
+    assert.deepEqual(routes.slice(4), ["https://chatgpt.com/backend-api/transcribe"]);
 });
