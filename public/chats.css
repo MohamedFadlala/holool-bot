@@ -32,6 +32,7 @@ td small { display:block; color:var(--muted); font-size:11px; margin-top:1px; }
 td:first-child { white-space:normal; overflow-wrap:anywhere; }
 .chat-open { border:0; border-radius:5px; background:transparent; color:#0059bc; font:inherit; font-weight:700; padding:0; text-align:left; cursor:pointer; }
 .chat-open:hover { text-decoration:underline; }
+.chat-topic-badge { display:inline-block; margin-top:4px; padding:1px 7px; border-radius:6px; background:#e5f2ff; color:#20527e; font-size:11px; font-weight:600; }
 .paging { padding:10px 20px; justify-content:flex-end; }
 .paging span { margin-right:auto; font-size:12px; color:var(--muted); }
 .usage-chart { display:flex; gap:5px; align-items:end; padding:13px 20px 8px; min-height:138px; overflow-x:auto; }
@@ -43,6 +44,10 @@ td:first-child { white-space:normal; overflow-wrap:anywhere; }
 #chat-dialog { padding:0; width:min(850px,calc(100vw - 24px)); max-height:calc(100dvh - 30px); background:white; border:1px solid var(--line); border-radius:13px; color:var(--ink); }
 #chat-dialog::backdrop { background:#071b3980; }
 #chat-dialog .report-heading { position:sticky; top:0; z-index:1; background:white; }
+.chat-topic-form { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 20px; background:#f8fbff; border-bottom:1px solid var(--line); }
+.chat-topic-form label { margin:0; font-weight:600; }
+.chat-topic-form select { width:auto; max-width:100%; padding:6px 9px; background:white; font:inherit; }
+#topic-status { color:var(--muted); font-size:13px; overflow-wrap:anywhere; }
 .detail-section { padding:14px 20px; }
 .detail-section h3 { margin:0 0 6px; font:700 17px Instrument Sans,sans-serif; }
 #detail-totals { color:var(--muted); margin-bottom:8px; }
@@ -54,7 +59,7 @@ td:first-child { white-space:normal; overflow-wrap:anywhere; }
 .transcript small { display:block; font-size:10px; color:var(--muted); margin-top:4px; }
 @media (max-width:890px) { .report-totals { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:500px) {
-  .report-heading,.empty-state,.report-note,.paging { padding-left:12px; padding-right:12px; }
+  .report-heading,.empty-state,.report-note,.paging,.chat-topic-form { padding-left:12px; padding-right:12px; }
   .usage-chart { gap:2px; }
   .chart-column { flex:1 1 0; }
   .chart-column:last-child small { justify-self:end; }

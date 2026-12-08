@@ -43,6 +43,8 @@ export function initDb(): void {
             user_id TEXT PRIMARY KEY,
             first_name TEXT,
             username TEXT,
+            phone_number TEXT,
+            topic TEXT,
             first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             message_count INTEGER DEFAULT 0
@@ -103,6 +105,9 @@ export function initDb(): void {
         CREATE INDEX IF NOT EXISTS idx_handoffs_chat ON whatsapp_handoffs(chat_id, id);
     `);
     db.transaction(() => {
+        const userColumns = new Set((db.pragma("table_info(users)") as { name: string }[]).map(column => column.name));
+        if (!userColumns.has("phone_number")) db.exec("ALTER TABLE users ADD COLUMN phone_number TEXT");
+        if (!userColumns.has("topic")) db.exec("ALTER TABLE users ADD COLUMN topic TEXT");
         if (!db.prepare("SELECT 1 FROM pragma_table_info('chat_history') WHERE name = 'prompt_revision'").get()) {
             db.exec("ALTER TABLE chat_history ADD COLUMN prompt_revision INTEGER NOT NULL DEFAULT 0");
         }

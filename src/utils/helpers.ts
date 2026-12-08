@@ -8,3 +8,8 @@ export function truncateText(text: string, maxLength: number = 4000): string {
 export function formatUserId(userId: number): string {
     return `user_${userId}`;
 }
+
+export function phoneFromJid(jid: string | null | undefined): string | undefined {
+    const match = jid?.match(/^(\d{7,15})(?::\d+)?@s\.whatsapp\.net$/);
+    return match ? "+" + match[1] : undefined;
+}

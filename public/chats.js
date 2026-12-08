@@ -3,6 +3,10 @@ const range = $("#range");
 const chatSort = $("#chat-sort");
 const chartMetric = $("#trend-metric");
 const dialog = $("#chat-dialog");
+const topicSelect = $("#chat-topic");
+const saveTopic = $("#save-topic");
+const topicStatus = $("#topic-status");
+const unavailablePhone = "Phone number unavailable";
 const integer = new Intl.NumberFormat();
 const dollars = new Intl.NumberFormat("en-US", {
   style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6
@@ -16,6 +20,10 @@ let revision = 0;
 let chatRevision = 0;
 let chatId;
 let before;
+let openRevision = 0;
+let topicRevision = 0;
+let savedTopic = "";
+const topicGroups = new Map();
 
 const count = value => value == null ? "—" : integer.format(value);
 const cost = value => value == null ? "—" : value > 0 && value < 0.000001 ? "<$0.000001" : dollars.format(value);
@@ -143,10 +151,21 @@ function renderTrend() {
 }
 
 function displayName(chat) {
-  return chat.id.endsWith("@g.us") ? "WhatsApp group" : chat.name || chat.id;
+  return chat.id.endsWith("@g.us") ? "WhatsApp group" : chat.name || "WhatsApp contact";
 }
 
 function renderChats(data) {
+  if (topicGroups.size === 0) {
+    for (const { group, topics } of data.chatTopics) {
+      const options = element("optgroup");
+      options.label = group;
+      for (const topic of topics) {
+        topicGroups.set(topic, group);
+        options.append(new Option(topic, topic));
+      }
+      topicSelect.append(options);
+    }
+  }
   const empty = $("#chats-empty");
   empty.hidden = data.chats.length > 0;
   empty.textContent = search ? "No chats match this search." : "Incoming WhatsApp conversations will appear here.";
@@ -156,7 +175,10 @@ function renderChats(data) {
     const button = element("button", displayName(chat), "chat-open");
     button.type = "button";
     button.addEventListener("click", () => void openChat(chat));
-    name.append(button, element("small", chat.id));
+    name.append(button, element("small", chat.phone || unavailablePhone));
+    if (topicGroups.has(chat.topic)) {
+      name.append(element("span", topicGroups.get(chat.topic) + " · " + chat.topic, "chat-topic-badge"));
+    }
     row.append(name, element("td", formattedDate(chat.lastSeen)), element("td", count(chat.requests)),
       element("td", count(chat.tokens)), costCell(chat));
     return row;
@@ -197,10 +219,16 @@ function messageRow(message) {
 }
 
 async function openChat(chat) {
+  ++openRevision;
   chatId = chat.id;
   before = null;
   $("#detail-title").textContent = displayName(chat);
-  $("#detail-id").textContent = chat.id;
+  $("#detail-phone").textContent = chat.phone || unavailablePhone;
+  savedTopic = chat.topic || "";
+  topicSelect.value = savedTopic;
+  topicSelect.disabled = false;
+  saveTopic.disabled = true;
+  topicStatus.textContent = "";
   $("#detail-totals").textContent = "Loading chat…";
   $("#transcript").replaceChildren();
   $("#detail-models").replaceChildren();
@@ -212,12 +240,18 @@ async function openChat(chat) {
 
 async function loadChat(older, live = false) {
   const request = ++chatRevision;
+  const topicRequest = topicRevision;
   const loadOlder = $("#older");
   loadOlder.disabled = true;
   alertAt("#detail-error", "");
   try {
     const result = await get("chat", older ? { id: chatId, before } : { id: chatId });
     if (request !== chatRevision) return;
+    $("#detail-phone").textContent = result.chat.phone || unavailablePhone;
+    if (topicRequest === topicRevision && !topicSelect.disabled && topicSelect.value === savedTopic) {
+      savedTopic = result.chat.topic || "";
+      topicSelect.value = savedTopic;
+    }
     if (!live) before = result.before;
     loadOlder.hidden = before == null;
     const transcript = $("#transcript");
@@ -240,7 +274,41 @@ async function loadChat(older, live = false) {
   }
 }
 
-dialog.addEventListener("close", () => { ++chatRevision; void refresh(false); });
+topicSelect.addEventListener("change", () => {
+  saveTopic.disabled = topicSelect.value === savedTopic;
+  topicStatus.textContent = "";
+});
+$("#chat-topic-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (saveTopic.disabled) return;
+  const current = openRevision;
+  ++topicRevision;
+  topicSelect.disabled = true;
+  saveTopic.disabled = true;
+  topicStatus.textContent = "Saving…";
+  try {
+    const response = await fetch("/api/chat/topic", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: chatId, topic: topicSelect.value || null }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.message || "Could not save the chat topic.");
+    if (current !== openRevision) return;
+    savedTopic = result.topic || "";
+    topicStatus.textContent = "Topic saved.";
+  } catch (error) {
+    if (current === openRevision) topicStatus.textContent = error.message;
+  } finally {
+    if (current === openRevision) {
+      topicSelect.disabled = false;
+      saveTopic.disabled = topicSelect.value === savedTopic;
+    }
+  }
+});
+
+dialog.addEventListener("close", () => { ++openRevision; ++chatRevision; void refresh(false); });
 $("#older").addEventListener("click", () => void loadChat(true));
 $("#refresh").addEventListener("click", () => void refresh());
 range.addEventListener("change", () => { offset = 0; void refresh(); });

@@ -1,5 +1,21 @@
 import { getConnection } from "./database";
 import { Logger } from "../utils/logger";
+import { phoneFromJid } from "../utils/helpers";
+
+type ChatIdentity = { id: string; name: string | null; phone: string | null; topic: string | null };
+// Baileys stores reverse mappings by LID user, without the device suffix.
+const lidMappingJoin = `
+    LEFT JOIN whatsapp_sessions mapping ON c.user_id GLOB '*@lid'
+        AND mapping.id = ? || substr(c.user_id, 1, instr(replace(c.user_id, '@', ':'), ':') - 1) || '_reverse'
+`;
+const chatPhone = `COALESCE(c.phone_number, CASE WHEN json_valid(mapping.session_data)
+    THEN '+' || json_extract(mapping.session_data, '$') END)`;
+const chatIdentity = `c.user_id AS id, c.first_name AS name, ${chatPhone} AS phone, c.topic`;
+
+function withPhone<T extends ChatIdentity>(chat: T) {
+    const phone = chat.phone && /^\+\d{7,15}$/.test(chat.phone) ? chat.phone : phoneFromJid(chat.id);
+    return { ...chat, phone: phone ?? null };
+}
 
 export interface ModelUsage {
     provider: string;
@@ -80,25 +96,31 @@ export function usageSummary(since: string, chatId: string | null = null) {
     };
 }
 
-export function listChats(since: string, search: string, offset: number, sort: string) {
+export function listChats(since: string, search: string, offset: number, sort: string, sessionId: string) {
     const db = getConnection();
     const match = "%" + search.replace(/[!_%]/g, value => "!" + value) + "%";
+    const internationalPhone = /^\+\d+$/.test(search);
+    const idMatch = internationalPhone ? "%" + search.slice(1) + "%@s.whatsapp.net" : match;
     const order = sort === "cost" ? "costUsd DESC, " : sort === "tokens" ? "tokens DESC, " : "";
     const rows = db.prepare(`
-        SELECT c.user_id AS id, c.first_name AS name, c.last_seen AS lastSeen, ${totals}
+        SELECT ${chatIdentity}, c.last_seen AS lastSeen, ${totals}
         FROM users c
+        ${lidMappingJoin}
         LEFT JOIN model_usage u ON u.chat_id = c.user_id AND u.created_at >= ?
         WHERE c.user_id LIKE ? ESCAPE '!' OR c.first_name LIKE ? ESCAPE '!'
+            OR ${chatPhone} LIKE ? ESCAPE '!'
         GROUP BY c.user_id
         ORDER BY ${order}c.last_seen DESC, c.user_id
         LIMIT 26 OFFSET ?
-    `).all(since, match, match, offset);
-    return { chats: rows.slice(0, 25), hasMore: rows.length > 25 };
+    `).all(sessionId + ":lid-mapping:", since, idMatch, match, match, offset) as ChatIdentity[];
+    return { chats: rows.slice(0, 25).map(withPhone), hasMore: rows.length > 25 };
 }
 
-export function chatDetail(chatId: string, since: string, before: number) {
+export function chatDetail(chatId: string, since: string, before: number, sessionId: string) {
     const db = getConnection();
-    const chat = db.prepare("SELECT user_id AS id, first_name AS name FROM users WHERE user_id = ?").get(chatId);
+    const chat = db.prepare(`
+        SELECT ${chatIdentity} FROM users c ${lidMappingJoin} WHERE c.user_id = ?
+    `).get(sessionId + ":lid-mapping:", chatId) as ChatIdentity | undefined;
     if (!chat) return;
     const rows = db.prepare(`
         SELECT id, role, content, created_at AS createdAt
@@ -107,7 +129,7 @@ export function chatDetail(chatId: string, since: string, before: number) {
     `).all(chatId, before) as { id: number }[];
     const messages = rows.slice(0, 50).reverse();
     return {
-        chat, messages, before: rows.length > 50 ? messages[0].id : null,
+        chat: withPhone(chat), messages, before: rows.length > 50 ? messages[0].id : null,
         usage: usageSummary(since, chatId)
     };
 }

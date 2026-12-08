@@ -2,18 +2,19 @@ import { getConnection } from "./database";
 import { ChatMessage } from "./models";
 
 export class ChatRepository {
-    upsertUser(userId: string, firstName: string = "", username: string = ""): void {
+    upsertUser(userId: string, firstName: string = "", username: string = "", phone?: string): void {
         const db = getConnection();
         const stmt = db.prepare(`
-            INSERT INTO users (user_id, first_name, username, message_count)
-            VALUES (?, ?, ?, 1)
+            INSERT INTO users (user_id, first_name, username, message_count, phone_number)
+            VALUES (?, ?, ?, 1, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 first_name = excluded.first_name,
                 username = excluded.username,
+                phone_number = COALESCE(excluded.phone_number, users.phone_number),
                 last_seen = CURRENT_TIMESTAMP,
                 message_count = message_count + 1
         `);
-        stmt.run(userId, firstName, username);
+        stmt.run(userId, firstName, username, phone ?? null);
     }
 
     getUserCount(): number {

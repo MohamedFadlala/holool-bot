@@ -6,13 +6,15 @@ import { join } from "node:path";
 import type { WASocket } from "@whiskeysockets/baileys";
 import { Settings } from "../src/config/settings";
 import { SYSTEM_PROMPT, SYSTEM_PROMPT_VERSION } from "../src/config/system-prompt";
+import { phoneFromJid } from "../src/utils/helpers";
 
 const directory = mkdtempSync(join(tmpdir(), "holool-handoffs-"));
 Settings.DATABASE_PATH = join(directory, "test.db");
 const { getConnection, initDb } = require("../src/storage/database") as typeof import("../src/storage/database");
-const { handoffInstructions, HANDOFF_RECIPIENTS, parseHandoffReply, phoneFromJid, sendHandoff } =
+const { handoffInstructions, HANDOFF_RECIPIENTS, parseHandoffReply, sendHandoff } =
     require("../src/whatsapp/handoffs") as typeof import("../src/whatsapp/handoffs");
 const config = require("../src/admin/config") as typeof import("../src/admin/config");
+const { listChats, chatDetail } = require("../src/storage/usage") as typeof import("../src/storage/usage");
 initDb();
 const db = getConnection();
 after(() => {
@@ -26,6 +28,25 @@ const action = { recipient: "sales" as const, summary: "عميل يريد عرض
 function socket(send: (jid: string, content: { text: string }) => Promise<unknown>) {
     return { sendMessage: send } as Pick<WASocket, "sendMessage">;
 }
+
+test("existing LID chats use the linked session's saved phone mapping", () => {
+    const chatId = "15550100100:2@lid";
+    const unmappedId = "15550100101@lid";
+    const sessionId = "phone-mapping-test";
+    const phone = "+15550100200";
+    const insertUser = db.prepare("INSERT INTO users (user_id) VALUES (?)");
+    insertUser.run(chatId);
+    insertUser.run(unmappedId);
+    db.prepare("INSERT INTO whatsapp_sessions (id, session_data) VALUES (?, ?)")
+        .run(`${sessionId}:lid-mapping:15550100100_reverse`, JSON.stringify(phone.slice(1)));
+
+    assert.equal(chatDetail(chatId, "", Number.MAX_SAFE_INTEGER, sessionId)?.chat.phone, phone);
+    assert.equal(chatDetail(chatId, "", Number.MAX_SAFE_INTEGER, "other-session")?.chat.phone, null);
+    assert.equal(chatDetail(unmappedId, "", Number.MAX_SAFE_INTEGER, sessionId)?.chat.phone, null);
+    const results = listChats("", phone, 0, "recent", sessionId).chats;
+    assert.deepEqual(results.map(({ id, phone }) => ({ id, phone })), [{ id: chatId, phone }]);
+    assert.equal(listChats("", "+15550100101", 0, "recent", sessionId).chats.length, 0);
+});
 
 test("ordinary Arabic replies are accepted without creating a handoff", () => {
     assert.deepEqual(parseHandoffReply("  نعم، أقدر أساعدك.  ", history),

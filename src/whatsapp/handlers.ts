@@ -13,7 +13,8 @@ import type { ImageAttachment } from "../utils/image-utils";
 import { imagePrompt } from "../providers/vision";
 import { messageBuffer } from "./message-buffer";
 import type { BufferedMessage } from "./message-buffer";
-import { handoffInstructions, INVALID_REPLY, parseHandoffReply, phoneFromJid, sendHandoff } from "./handoffs";
+import { handoffInstructions, INVALID_REPLY, parseHandoffReply, sendHandoff } from "./handoffs";
+import { phoneFromJid } from "../utils/helpers";
 import { botActivity } from "./activity";
 
 const chatRepo = new ChatRepository();
@@ -113,7 +114,7 @@ export async function handleIncomingMessage(sock: WASocket, msg: WAMessage, sess
         if (image || audio) Logger.info(`[${sessionId}] Received ${audio ? "audio" : "image"} from ${remoteJid}`);
         else Logger.info(`[${sessionId}] Received message from ${remoteJid}: ${text.substring(0, 100)}${text.length > 100 ? "..." : ""}`);
 
-        chatRepo.upsertUser(remoteJid, pushName, "");
+        chatRepo.upsertUser(remoteJid, pushName, "", phoneFromJid(remoteJid) ?? phoneFromJid(msg.key.remoteJidAlt));
         messageBuffer.push(remoteJid, { message: msg, text, audio, image }, sock, async (jid, messages, wsock) => {
             try {
                 if (!isActive()) return;

@@ -5,6 +5,7 @@ import { toBuffer } from "qrcode";
 import { hasLinkedDevice } from "../whatsapp/auth-store";
 import { sessionManager } from "../whatsapp/session-manager";
 import { chatDetail, listChats, usageReporter, usageSummary } from "../storage/usage";
+import { chatTopics, isChatTopic, saveChatTopic } from "../storage/chat-topics";
 import { Settings } from "../config/settings";
 import { codexStatus, disconnectCodex, hasCodexProfile, startCodexLogin } from "../providers/codex-auth";
 import { listCodexModels } from "../providers/codex";
@@ -141,6 +142,12 @@ async function editSettings(req: IncomingMessage, res: ServerResponse, path: str
     const field = (key: string) => typeof data[key] === "string" ? data[key].trim() as string : "";
 
     switch (path) {
+        case "/api/chat/topic": {
+            const chatId = field("id");
+            if (!chatId || !isChatTopic(data.topic)) throw new HttpError(400, "Choose a supported chat topic.");
+            if (!saveChatTopic(chatId, data.topic)) throw new HttpError(404, "Chat not found.");
+            return json(res, { topic: data.topic });
+        }
         case "/api/prompt": {
             const prompt = field("prompt");
             if (!prompt || prompt.length > 32000) throw new HttpError(400, "Enter a system prompt of up to 32,000 characters.");
@@ -215,12 +222,15 @@ function usageDashboard(res: ServerResponse, path: string, query: URLSearchParam
     if (path === "/api/chats") {
         const offset = Number(query.get("offset") ?? "0");
         if (!Number.isSafeInteger(offset) || offset < 0) throw new HttpError(400, "Invalid page.");
-        return json(res, listChats(since, (query.get("q") ?? "").slice(0, 120), offset, query.get("sort") ?? "recent"));
+        return json(res, {
+            ...listChats(since, (query.get("q") ?? "").slice(0, 120), offset, query.get("sort") ?? "recent", whatsappSessionId),
+            chatTopics
+        });
     }
     const id = query.get("id");
     const before = Number(query.get("before") ?? Number.MAX_SAFE_INTEGER);
     if (!id || !Number.isSafeInteger(before) || before < 1) throw new HttpError(400, "Invalid chat request.");
-    const result = chatDetail(id, since, before);
+    const result = chatDetail(id, since, before, whatsappSessionId);
     if (!result) throw new HttpError(404, "Chat not found.");
     return json(res, result);
 }

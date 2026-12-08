@@ -61,7 +61,7 @@
       </section>
       <section class="panel report-panel" aria-labelledby="chats-title">
         <div class="report-heading"><div><h2 id="chats-title">WhatsApp chats</h2><p>Open a chat to see its transcript and usage by model. Chats and open conversations update automatically every 5 seconds.</p></div>
-          <form class="chat-search" id="search-form"><label for="search">Find a chat</label><input id="search" type="search" placeholder="Name or WhatsApp ID" maxlength="120"><button class="report-button" type="submit">Search</button><label for="chat-sort">Sort</label><select id="chat-sort"><option value="recent">Last active</option><option value="cost">Highest cost</option><option value="tokens">Most tokens</option></select></form>
+          <form class="chat-search" id="search-form"><label for="search">Find a chat</label><input id="search" type="search" placeholder="Name or phone number" maxlength="120"><button class="report-button" type="submit">Search</button><label for="chat-sort">Sort</label><select id="chat-sort"><option value="recent">Last active</option><option value="cost">Highest cost</option><option value="tokens">Most tokens</option></select></form>
         </div>
         <div class="data-scroll"><table>
           <thead><tr><th scope="col">Chat</th><th scope="col">Last active</th><th scope="col">Requests</th><th scope="col">Total tokens</th><th scope="col">API cost</th></tr></thead>
@@ -73,7 +73,13 @@
     </div>
   </main>
   <dialog id="chat-dialog" aria-labelledby="detail-title">
-    <header class="report-heading"><div><h2 id="detail-title">Chat</h2><p id="detail-id"></p></div><form method="dialog"><button class="report-button">Close</button></form></header>
+    <header class="report-heading"><div><h2 id="detail-title">Chat</h2><p id="detail-phone"></p></div><form method="dialog"><button class="report-button">Close</button></form></header>
+    <form class="chat-topic-form" id="chat-topic-form">
+      <label for="chat-topic">Chat topic</label>
+      <select id="chat-topic" name="topic"><option value="">Unlabeled</option></select>
+      <button class="report-button" id="save-topic" type="submit" disabled>Save topic</button>
+      <span id="topic-status" role="status"></span>
+    </form>
     <p role="alert" class="report-error" id="detail-error" hidden></p>
     <section class="detail-section"><h3>Usage in this period</h3><p id="detail-totals"></p>
       <div class="data-scroll"><table>

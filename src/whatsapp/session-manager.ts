@@ -8,7 +8,7 @@ import { clearAuthState, hasLinkedDevice, useSqliteAuthState } from "./auth-stor
 import { messageBuffer } from "./message-buffer";
 import { handleIncomingMessage } from "./handlers";
 import { botActivity } from "./activity";
-import { phoneFromJid } from "./handoffs";
+import { phoneFromJid } from "../utils/helpers";
 
 type ConnectionStatus =
     | { state: "disconnected"; message?: string }

@@ -14,11 +14,6 @@ export interface HandoffAction { recipient: Recipient; summary: string; consentE
 interface HandoffRecord { recipient: Recipient; summary: string; status: "pending" | "sent" | "failed" }
 export const INVALID_REPLY = "عذراً، تعذر تجهيز الرد الآن. يرجى إعادة المحاولة؛ لم يتم تأكيد إرسال أي طلب للفريق.";
 
-export function phoneFromJid(jid: string | null | undefined): string | undefined {
-    const match = jid?.match(/^(\d{7,15})(?::\d+)?@s\.whatsapp\.net$/);
-    return match ? "+" + match[1] : undefined;
-}
-
 export function handoffInstructions(chatId: string, phone?: string): string {
     const previous = getConnection().prepare(`
         SELECT recipient, summary, status FROM whatsapp_handoffs
